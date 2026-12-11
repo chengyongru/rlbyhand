@@ -52,6 +52,7 @@ const ALL_PLANNED_CHAPTERS: PlannedChapter[] = [
   { id: '03', number: '03', name: '***' },
   { id: '04', number: '04', name: '***' },
   { id: '05', number: '05', name: '***' },
+  { id: '06', number: '06', name: '***' },
 ];
 
 export const PLANNED_CHAPTERS: PlannedChapter[] = ALL_PLANNED_CHAPTERS.filter(

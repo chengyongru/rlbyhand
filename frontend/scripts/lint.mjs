@@ -164,6 +164,7 @@ for (const file of mdxFiles) {
   const checks = [
     ['no-middle-dot', /·/g, 'contains middle dot "·" (use spaces instead)'],
     ['no-em-dash', /——/g, 'contains em-dash "——"'],
+    ['no-corner-brackets', /[「」『』]/g, 'contains corner bracket quotes "「」/『』" (use “” instead)'],
     ['no-live-tense', /今天/g, 'contains live-broadcast word "今天"'],
     ['no-fourth-wall', /黑板|粉笔/g, 'breaks fourth wall by mentioning "黑板/粉笔"'],
     ['no-unfilled-marker', /\[!empty\]/g, 'contains unfilled [!empty] placeholder'],

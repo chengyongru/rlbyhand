@@ -1,0 +1,112 @@
+import { ReinforceUpdateSketch, TokenLogProbSketch } from '../components/ReinforceWidgets';
+
+export const meta = {
+  name: '策略梯度与 REINFORCE',
+  published: false,
+};
+
+上一节我们把梯度上升走通了，但最后卡在语言模型真正的目标函数上
+
+$$
+J(\theta) = \sum_{y} P_\theta(y \mid x)\, R(y)
+$$
+
+当时我们遇到两个卡点。第一，求和号 $\sum_y$ 要求把模型可能说出的所有句子全枚举一遍，这根本算不完。第二，从模型里采样出离散的回答 $y$，再交给写死的 `if / else` 裁判打出 $0$ 或 $1$，这个过程没法直接求导，也就没法直接反向传播回参数 $\theta$。
+
+这一节我们就把这两道墙一起拆掉，推出第一版真正能跑通的大模型 RL 算法。
+
+在动手求导之前，我们得先弄清楚式子里的 $P_\theta(y \mid x)$ 在语言模型里到底是怎么算出来的。
+
+语言模型并不是一口气凭空变出整句话，而是一个词一个词往外吐的。还是拿第 0 节那道算术题来说，假设模型吐出正确答案 `3 * 7 + 12`，它可以拆成 $5$ 个连续步骤，每一步都根据前面已经写出的内容，由神经网络算出下一个词的概率。按概率论里的条件概率乘法公式，整句话的概率就是每一步概率的连乘
+
+$$
+P_\theta(y \mid x) = \prod_{t=1}^{T} P_\theta(y_t \mid x, y_{<t})
+$$
+
+这里 $y_t$ 是第 $t$ 个词，$y_{<t}$ 表示它前面已经生成的所有词。
+
+但在实际代码里，我们几乎不会直接把几十上百个小于 $1$ 的小数硬乘在一起。如果一句话有 $200$ 个词，哪怕每个词的概率都是 $0.5$，连乘起来也是 $0.5^{200} \approx 6.2 \times 10^{-61}$，在显卡常用的半精度浮点数里早就下溢变成 $0$ 了。
+
+解决办法很朴素，两边同时取自然对数（下文里的 $\log$ 都默认指以 $e$ 为底的自然对数 $\ln$），把连乘变成连加
+
+$$
+\log P_\theta(y \mid x) = \sum_{t=1}^{T} \log P_\theta(y_t \mid x, y_{<t})
+$$
+
+<TokenLogProbSketch />
+
+这里有一个特别关键的事实。一旦回答 $y$ 已经生成好了，算 $\log P_\theta(y \mid x)$ 时我们只需要把 $x$ 和 $y$ 喂进神经网络做一次前向计算，取出每个词对应的对数概率再加起来就行。这个过程里没有任何离散采样，全是加减乘除和指数对数，所以 $\log P_\theta(y \mid x)$ 对参数 $\theta$ 完全可导，PyTorch 可以直接算出 $\nabla_\theta \log P_\theta(y \mid x)$。
+
+有了这个前提，我们回到目标函数 $J(\theta) = \sum_y P_\theta(y \mid x)\, R(y)$，看看怎么算它的梯度 $\nabla_\theta J(\theta)$。因为求和的导数等于导数的和，而且对于固定的一条句子 $y$，裁判打出的分数 $R(y)$ 只跟句子本身有关，跟模型参数 $\theta$ 无关，可以直接当常数提到前面
+
+$$
+\nabla_\theta J(\theta) = \sum_{y} R(y)\, \nabla_\theta P_\theta(y \mid x)
+$$
+
+现在式子里卡住的还是求和号 $\sum_y$，因为前面没挂着 $P_\theta(y \mid x)$，没法写成期望用采样去近似。
+
+这时候回忆一下大一高数里的复合函数求导，对自然对数求导有
+
+$$
+\nabla_\theta \log P_\theta(y \mid x) = \frac{\nabla_\theta P_\theta(y \mid x)}{P_\theta(y \mid x)}
+$$
+
+把分母乘到左边，就得到一个常用的恒等式，叫对数导数技巧
+
+$$
+\nabla_\theta P_\theta(y \mid x) = P_\theta(y \mid x)\, \nabla_\theta \log P_\theta(y \mid x)
+$$
+
+把它代回刚才的梯度式子里，就能得到
+
+$$
+\nabla_\theta J(\theta) = \sum_{y} P_\theta(y \mid x)\, \Big[ R(y)\, \nabla_\theta \log P_\theta(y \mid x) \Big]
+$$
+
+仔细看最外面的 $\sum_y P_\theta(y \mid x)\, [\,\cdots\,]$，它正好就是按当前模型分布 $P_\theta$ 采样时的数学期望
+
+$$
+\nabla_\theta J(\theta) = \mathbb{E}_{y \sim P_\theta}\Big[ R(y)\, \nabla_\theta \log P_\theta(y \mid x) \Big]
+$$
+
+这样一来，开头那两个卡点就同时解决了。
+
+第一，我们不再需要枚举所有句子了。既然它是按 $P_\theta$ 采样的期望，根据大数定律，只要让当前模型自己采样生成 $N$ 条回答 $y^{(1)}, y^{(2)}, \dots, y^{(N)}$，把括号里的东西算出来取平均，就是真实梯度的无偏估计
+
+$$
+\nabla_\theta J(\theta) \approx \frac{1}{N} \sum_{i=1}^{N} R(y^{(i)})\, \nabla_\theta \log P_\theta(y^{(i)} \mid x)
+$$
+
+第二，我们根本不需要对裁判 $R(y)$ 求导。裁判只负责给采样出来的句子打个标量分数 $0$ 或 $1$，当成权重乘在前面。真正需要求导的只有 $\log P_\theta(y^{(i)} \mid x)$，而我们刚刚已经确认过，它对参数 $\theta$ 完全可导。
+
+这个用采样加权对数概率来估计梯度的算法，就是强化学习里最经典的 **REINFORCE**。
+
+看这个公式实际在做什么，其实很直接。
+
+如果模型采样出一条回答，裁判判它做对了（$R = 1$），梯度就是 $+\nabla_\theta \log P_\theta(y \mid x)$，沿着这个方向更新参数，就是在把这条正确回答里每一个词的出现概率往上拉。如果裁判判它做错了（$R = 0$），梯度乘上 $0$ 直接归零，模型就不往这条回答的方向推。又因为所有回答的概率加起来恒等于 $1$，正确回答的概率被拉高之后，错误回答的概率自然就会被挤下去。
+
+<ReinforceUpdateSketch />
+
+配合上一节提到的“梯度上升等价于给 loss 加个负号做梯度下降”，把上面的公式写成 PyTorch 训练循环，核心代码不到十行
+
+```python
+for step in range(num_steps):
+    answers = [model.generate(prompt) for _ in range(N)]
+    rewards = [judge(y, [3, 7, 12], 33) for y in answers]
+    log_probs = [model.log_prob(prompt, y) for y in answers]
+
+    loss = -sum(r * lp for r, lp in zip(rewards, log_probs)) / N
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+```
+
+注意代码里 `rewards` 只是几个普通的浮点数 `0` 或 `1`，反向传播根本不会经过 `judge`，梯度只沿着 `log_probs` 一路流回模型参数里。
+
+到这里，我们就得到了第一版能直接跑起来的 RL 训练代码。
+
+不过如果真把这几行代码拿去训模型，很快就会发现它训得非常磕绊。
+
+第一，当裁判只打 $0$ 或 $1$ 时，所有答错的样本乘上 $0$ 之后都白算了，模型只知道“对的要鼓励”，却没有被明确告知“错的要压低概率”。第二，采样出来的梯度方差极大，有时候一轮 $N$ 次尝试全错，整步梯度全是 $0$，白白空转，有时候碰巧撞对一两条，参数又会猛抖一下，训练曲线上蹿下跳。
+
+怎么把这些答错的样本也利用起来，同时让训练稳下来，我们在下一节里接着聊。

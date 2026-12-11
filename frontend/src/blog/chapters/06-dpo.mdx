@@ -1,0 +1,84 @@
+import { ChalkTip } from '../components/ChalkTip';
+import { DpoPipelineSketch, OnlineVsOfflineSketch } from '../components/DpoWidgets';
+
+export const meta = {
+  name: '离线偏好对齐与在线探索',
+  published: false,
+};
+
+上一节末尾我们留了一个问题。如果遇上写总结、润色语气、拒绝危险请求这类任务，我们根本写不出一段 `if / else` 代码去判断哪句话算对、哪句话算错。
+
+既然机器裁判写不出来，最直接的办法就是请人（或者更强的大模型）来当裁判。但让人给每一条回答打一个精确的绝对分数是很不靠谱的，这会儿心情好打 $8$ 分，过一会儿可能就打 $6$ 分。相比之下，把同一道题 $x$ 的两条回答摆在一起，让人挑出哪一条更好，结果就要稳定得多。我们习惯把挑出来更好的那条记作 $y_w$，更差的那条记作 $y_l$。
+
+怎么把这种“成对比较”变成数学公式呢？假设背后存在一个隐含的打分函数 $r(x, y)$，统计学里最常用 **Bradley-Terry 模型**，拿两条回答的分数差套进 Sigmoid 函数 $\sigma(z) = \frac{1}{1 + e^{-z}}$，来表示 $y_w$ 比 $y_l$ 更好的概率
+
+$$
+P(y_w \succ y_l \mid x) = \sigma\big(r(x, y_w) - r(x, y_l)\big) = \frac{1}{1 + \exp\big(-(r(x, y_w) - r(x, y_l))\big)}
+$$
+
+代两个数就能看出它的合理性。如果两条回答分数相等，差值为 $0$，$\sigma(0) = 0.5$，代表胜负五五开。如果 $y_w$ 比 $y_l$ 高出 $2$ 分，$\sigma(2) \approx 0.88$，代表大概率会选 $y_w$。
+
+早期的 RLHF 路线就是顺着这个式子分两步走的。第一步，收集一大批成对数据 $(x, y_w, y_l)$，单独训练一个神经网络奖励模型 $r_\phi(x, y)$，让它在好回答上的打分尽量比差回答高。第二步，把这个训好的奖励模型当成裁判，再跑第 04 节那套带 KL 惩罚的在线强化学习
+
+$$
+\max_{\theta} \; \mathbb{E}_{y \sim P_\theta}\big[ r(x, y) \big] - \beta\, D_{\text{KL}}(P_\theta \,\|\, P_{\text{ref}})
+$$
+
+这套流程能跑通，但工程负担非常重。你不仅得额外训练和部署一个奖励模型，在线采样占显存又耗时，而且策略模型还特别容易去钻那个神经网络奖励模型的漏洞。
+
+后来研究者仔细审视上面那个带 KL 惩罚的最大化目标，发现其实根本不需要大费周章分两步走。因为固定任意一个奖励函数 $r(x, y)$，上面这个优化问题在数学上<ChalkTip label="可以直接求出解析最优解"><span className="chalk-tip-line">令归一化常数 $Z(x) = \sum_{y} P_{\text{ref}}(y \mid x)\exp\big(\frac{1}{\beta}r(x, y)\big)$，并定义分布 $P^*(y \mid x) = \frac{1}{Z(x)} P_{\text{ref}}(y \mid x)\exp\big(\frac{1}{\beta}r(x, y)\big)$，把原目标函数做恒等改写</span><span className="chalk-tip-math">$\sum_{y} P(y \mid x)\, r(x, y) - \beta \sum_{y} P(y \mid x) \log \frac{P(y \mid x)}{P_{\text{ref}}(y \mid x)} = -\beta\, D_{\text{KL}}(P \,\|\, P^*) + \beta \log Z(x)$</span><span className="chalk-tip-line">因为第二项 $\beta \log Z(x)$ 与待优化的 $P$ 无关，而 KL 散度永远大于等于 $0$，当且仅当 $P = P^*$ 时取到 $0$，所以 $P^*$ 就是唯一的最大值解。</span></ChalkTip>
+
+$$
+P^*(y \mid x) = \frac{1}{Z(x)}\, P_{\text{ref}}(y \mid x)\, \exp\!\left(\frac{1}{\beta} r(x, y)\right)
+$$
+
+其中 $Z(x) = \sum_y P_{\text{ref}}(y \mid x) \exp\big(\frac{1}{\beta} r(x, y)\big)$ 是为了让所有回答概率加起来等于 $1$ 的归一化常数。
+
+既然最优模型 $P^*$ 和奖励函数 $r$ 之间有这么干净的一一对应关系，我们干脆把式子反过来解出 $r(x, y)$。把 $P_{\text{ref}}$ 除过去、$Z(x)$ 乘过去，两边取自然对数再乘上 $\beta$，立刻得到
+
+$$
+r(x, y) = \beta \log \frac{P^*(y \mid x)}{P_{\text{ref}}(y \mid x)} + \beta \log Z(x)
+$$
+
+单看这一行，后面那个 $\log Z(x)$ 依然要把所有可能的句子加一遍，根本算不出来。但别忘了，前面的 Bradley-Terry 概率公式里用到的恰好是同一道题下两条回答的**分数差** $r(x, y_w) - r(x, y_l)$。把好坏两条回答代进去一减，跟具体回答无关的 $\beta \log Z(x)$ 当场就一正一负抵消掉了。
+
+现在把待训练的模型 $P_\theta$ 放进 $P^*$ 的位置，最大化偏好对的对数似然，就得到了直接偏好优化（简称 **DPO**）的损失函数
+
+$$
+L_{\text{DPO}}(\theta) = -\log \sigma\!\left( \beta \log \frac{P_\theta(y_w \mid x)}{P_{\text{ref}}(y_w \mid x)} - \beta \log \frac{P_\theta(y_l \mid x)}{P_{\text{ref}}(y_l \mid x)} \right)
+$$
+
+<DpoPipelineSketch />
+
+看懂这个式子之后，你会发现整个训练突然退化得像普通监督学习一样清爽。训练循环里既没有单独的奖励模型，也没有慢吞吞的 `model.generate` 在线采样，只需要拿事先准备好的偏好对 $(x, y_w, y_l)$ 做前向计算就行（注意式子里的整句对数概率 $\log P_\theta(y \mid x)$ 是这句话所有词的对数概率之和，所以代码里用 `.sum()`）
+
+```python
+for prompt, y_w, y_l in preference_dataset:
+    lp_w = model.log_prob(prompt, y_w).sum()
+    lp_l = model.log_prob(prompt, y_l).sum()
+    with torch.no_grad():
+        ref_w = ref_model.log_prob(prompt, y_w).sum()
+        ref_l = ref_model.log_prob(prompt, y_l).sum()
+
+    diff = (lp_w - ref_w) - (lp_l - ref_l)
+    loss = -torch.nn.functional.logsigmoid(beta * diff)
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+```
+
+因为彻底省掉了在线生成时的多份采样缓存，它的显存开销极低。在我们仓库对 `Qwen2.5-0.5B-Instruct` 的实测记录里，同样开 LoRA 训练，在线 GRPO 和 PPO 的峰值显存大约在 `2.39 GiB` 到 `3.49 GiB` 之间，而离线 DPO 只需要 `1.50 GiB`。
+
+看到这里，一个很自然的问题就来了。既然离线 DPO 又快又省显存，代码还这么短，为什么做数学推理和代码生成的大模型（比如 DeepSeek-R1 这类路线）还是非要费劲跑在线 GRPO 不可呢？
+
+核心原因在于**离线数据不会跟着模型一起进化**。
+
+<OnlineVsOfflineSketch />
+
+离线 DPO 从头到尾都在啃一份事先录好的静态题库。首先，如果某道难题底模一开始几乎做不对（比如我们在实测中用冻结底模探测了 $24$ 道三数算术题，总共只撞出 $2$ 道既有正确回答又有错误回答的配对），离线 DPO 手里就只有寥寥几条样本来回炒冷饭。其次，随着参数 $\theta$ 一路更新，模型自己的说话分布早就变了，它在当前阶段新冒出来的坏习惯或者新摸索出来的解题思路，静态数据集里根本没有，自然也没法针对性地纠偏和强化。
+
+而在线 RL 走的是一条闭环反馈的路子。每一轮都是**拿最新鲜的模型去现场做题，裁判当场判分，立刻顺着刚暴露的对错更新**。只要题目有明确可验证的对错标准，在线探索的天花板就远高于啃静态离线数据。所以在工程实践里，没有标准裁判的主观偏好对齐往往优先用轻量的离线 DPO，而有严密裁判的数学、代码与逻辑推理，则是以 GRPO 为代表的在线 RL 的主战场。
+
+写到这里，这本小册子的主线就全部串完了。
+
+回头看一遍我们走过的路，从第 00 节把一道三数算术题写成期望得分最大化 $\max_\theta \mathbb{E}[R(y)]$，到第 01 节顺着偏导和梯度更新参数，第 02 节用对数导数技巧绕开不可导写出 REINFORCE，第 03 节减去组内均值基线得到 GRPO，第 04 节为了复用旧样本引入重要性采样、PPO 裁剪与 KL 牵引，第 05 节排查奖励漏洞与熵坍缩，再到这一节对比离线 DPO 与在线探索。这些名字听起来唬人的算法并不是凭空掉下来的天书，每一步都只是在老老实实修补上一步暴露出来的真问题而已。希望这几篇短文能帮你把心里的那层窗户纸捅破，剩下的就交给代码和实验吧。
