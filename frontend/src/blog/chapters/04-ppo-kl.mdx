@@ -1,0 +1,101 @@
+import { ChalkTip } from '../components/ChalkTip';
+import { KlAnchorSketch, PpoClipSketch } from '../components/PpoKlWidgets';
+
+export const meta = {
+  name: '旧样本复用与裁剪约束',
+  published: false,
+};
+
+上一节结尾我们遇到了一个很现实的时间账。语言模型在生成回答时只能一个词一个词串行往外吐，速度非常慢，而把整句话喂进模型算对数概率和反向传播是可以并行计算的，速度很快。
+
+所以在实际训练里，大家都会先把采样时刻的模型参数记作一个快照 $\theta_{\text{old}}$，用它生成一批回答，然后拿着这同一批回答反复更新当前参数 $\theta$ 好几步（比如连续更新 $K = 4$ 步），榨干这批样本的价值之后再去做下一轮采样。
+
+想法很划算，但只要迈出第一步更新，当前模型参数 $\theta$ 就已经不等于采样时的 $\theta_{\text{old}}$ 了。
+
+这会立刻带来一个数学上的错位。我们的公式要求按当前模型 $P_\theta$ 采样求期望，但手里这批句子明明是从旧模型 $P_{\theta_{\text{old}}}$ 里抽出来的。直接假装它们来自新模型继续算梯度，账就彻底算串了。
+
+修正这个错位只需要一行很简单的代数恒等变形。对任意函数 $f(y)$，只要在求和号里同时乘上再除以旧模型的概率 $P_{\theta_{\text{old}}}(y \mid x)$，就能把新分布下的期望改写成旧分布下的期望
+
+$$
+\begin{aligned}
+\sum_{y} P_\theta(y \mid x)\, f(y) &= \sum_{y} P_{\theta_{\text{old}}}(y \mid x)\, \frac{P_\theta(y \mid x)}{P_{\theta_{\text{old}}}(y \mid x)}\, f(y) \\
+&= \mathbb{E}_{y \sim P_{\theta_{\text{old}}}}\!\left[ \frac{P_\theta(y \mid x)}{P_{\theta_{\text{old}}}(y \mid x)}\, f(y) \right]
+\end{aligned}
+$$
+
+概率统计里把这个换分布求期望的办法叫做**重要性采样**。
+
+落到语言模型的每一个词 $y_t$ 上，我们只需要算出新旧两个模型对同一个词的概率比值，记作 $r_t(\theta)$
+
+$$
+r_t(\theta) = \frac{P_\theta(y_t \mid x, y_{<t})}{P_{\theta_{\text{old}}}(y_t \mid x, y_{<t})}
+$$
+
+用这个比值乘上组内相对优势 $A_i$ 作为每一步要最大化的目标。你可以验证一下，在刚刚采样完做第一步更新时，$\theta$ 和 $\theta_{\text{old}}$ 完全相等，$r_t(\theta)$ 的值是 $1$，它对 $\theta$ 的导数正好退化回上一节的 $\nabla_\theta \log P_\theta$。到了第二步、第三步更新时，$r_t(\theta)$ 就会自动修正新旧模型之间的概率差异。
+
+但光靠重要性采样还远远不够。如果直接最大化 $r_t(\theta)\, A_i$ 连续更新好几步，模型很快就会失控。
+
+原因很容易算出来。假如某条回答拿到了正优势 $A_i = +2.0$，为了让 $r_t(\theta)\, A_i$ 尽可能大，优化器会拼命把新旧概率比值 $r_t(\theta)$ 往 $3$ 倍、$5$ 倍甚至 $10$ 倍推。但别忘了，这只是基于区区几条采样算出来的优势，手里样本这么少，一旦步子迈太大，把某几个词的概率猛拉十倍，其他正常词的概率就会瞬间塌掉。反过来，当 $A_i = -2.0$ 时，优化器又会把 $r_t(\theta)$ 一步压向 $0$，可能把碰巧出现在错误算式里的正常加号或数字也一棒子打死。
+
+为了给多步复用装上刹车，近端策略优化（简称 **PPO**）提出了一个非常干脆的裁剪机制。
+
+我们选定一个很小的容忍幅度 $\varepsilon$（通常取 $0.2$），规定新旧概率的比值 $r_t(\theta)$ 最好只允许在 $[1 - \varepsilon, 1 + \varepsilon]$ 也就是 $[0.8, 1.2]$ 这个窄区间里变动，然后把每个词的目标函数写成两项取最小值
+
+$$
+J^{\text{CLIP}}_t(\theta) = \min\!\Big( r_t(\theta)\, A_i,\; \operatorname{clip}\big(r_t(\theta),\, 1 - \varepsilon,\, 1 + \varepsilon\big)\, A_i \Big)
+$$
+
+式子里的 $\operatorname{clip}(r_t, 0.8, 1.2)$ 就是普通的截断函数，小于 $0.8$ 就按 $0.8$ 算，大于 $1.2$ 就按 $1.2$ 算。
+
+初学者第一次看到外面的 $\min$ 往往会愣一下，其实只要分正负两种情况代个数字，立刻就能看懂它在防什么。
+
+先看正优势 $A_i = +2.0$，这时我们希望把概率比值 $r_t$ 往大里调。一旦更新了几步，$r_t$ 涨到了 $1.5$（超过了上限 $1.2$），未截断的第一项是 $1.5 \times 2.0 = 3.0$，截断后的第二项是 $1.2 \times 2.0 = 2.4$。两者取 $\min$ 得到常数 $2.4$，对 $\theta$ 的导数直接变成 $0$。意思是这个词的概率已经比旧模型涨了 $20\%$，够多了，就算继续往上推也不会给你多算半分功劳，梯度当场停手。但如果在更新别的样本时不小心把这个好词的概率挤低到了 $0.7$，第一项 $1.4$ 比第二项 $1.6$ 更小，$\min$ 会保留未截断的 $1.4$，让梯度继续把它救回来。
+
+再看负优势 $A_i = -2.0$，这时我们希望把 $r_t$ 往小里压，让乘积从 $-2.0$ 往上升。一旦 $r_t$ 已经被压到了 $0.5$（低于下限 $0.8$），第一项变成 $0.5 \times (-2.0) = -1.0$，截断后的第二项则是 $0.8 \times (-2.0) = -1.6$。注意 $-1.6$ 比 $-1.0$ 更小，取 $\min$ 之后又锁死在了常数 $-1.6$，导数归零，不再继续赶尽杀绝。
+
+<PpoClipSketch />
+
+一句话总结，$\min$ 永远在两项里挑更悲观的那一个。超出 $\pm 20\%$ 之外的额外甜头一律不认，梯度自动归零，而往错误方向跑偏的坏消息则照单全收，保留梯度往回拉。
+
+有了 $\operatorname{clip}$ 守住每一轮内部的更新幅度，是不是就万无一失了？还差最后一块拼图。
+
+$\operatorname{clip}$ 限制的只是当前模型 $\theta$ 和**本轮采样快照** $\theta_{\text{old}}$ 的距离。每进下一轮，$\theta_{\text{old}}$ 自己也会更新成最新的参数。几百轮累加下来，每次挪 $20\%$，模型照样可能一步步漂到离最初的基座模型十万八千里的地方，慢慢丧失正常的中文和数学表达能力。
+
+为了防止这种长程漂移，我们通常还会把训练开始前的初始模型冻结起来作为参考底模 $P_{\text{ref}}$，在目标函数里减去一项 **KL 散度惩罚**，用一个小系数 $\beta$（比如 $0.01$）拉住模型，不让它离底模太远。
+
+在 GRPO 的代码实现里，对采样出来的每一个词 $y_t$，记参考底模与当前模型的概率比值为 $\rho_t = \frac{P_{\text{ref}}(y_t \mid x, y_{<t})}{P_\theta(y_t \mid x, y_{<t})}$，常用下面这个单样本无偏估计量来算 KL 惩罚
+
+$$
+\hat{D}_{\text{KL}}(t) = \rho_t - \log \rho_t - 1
+$$
+
+这个式子既省掉了枚举整个词表，又保证了在每个词上算出来的惩罚值<ChalkTip label="永远大于等于零"><span className="chalk-tip-line">令函数 $g(\rho) = \rho - \ln \rho - 1$（其中 $\rho > 0$），对它求导可得</span><span className="chalk-tip-math">$g'(\rho) = 1 - \frac{1}{\rho}$</span><span className="chalk-tip-line">当 $0 < \rho < 1$ 时导数为负，函数递减。当 $\rho > 1$ 时导数为正，函数递增。所以 $\rho = 1$（也就是 $P_\theta$ 与参考底模 $P_{\text{ref}}$ 概率完全相等）是唯一的最小值点，此时 $g(1) = 0$，只要偏离底模就会产生正的惩罚。</span></ChalkTip>。
+
+<KlAnchorSketch />
+
+把重要性采样、PPO 裁剪和 KL 惩罚合在一起，我们就拼出了目前主流大模型 RLVR 训练最核心的损失函数（代码里 `log_prob` 返回一句话里每个词的对数概率向量）
+
+```python
+old_lps = [model.log_prob(prompt, y).detach() for y in answers]
+ref_lps = [ref_model.log_prob(prompt, y) for y in answers]
+
+for _ in range(K):
+    loss = 0.0
+    for i, y in enumerate(answers):
+        lp = model.log_prob(prompt, y)
+        ratio = torch.exp(lp - old_lps[i])
+        clipped = torch.clamp(ratio, 1.0 - eps, 1.0 + eps)
+        surr = torch.min(ratio * adv[i], clipped * adv[i])
+
+        rho = torch.exp(ref_lps[i] - lp)
+        kl = rho - (ref_lps[i] - lp) - 1.0
+        loss = loss - (surr - beta * kl).mean() / G
+
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+```
+
+算法层面的武器库到这里就已经相当完备了。
+
+但真正做过强化学习实验的人都知道，把损失函数写对只是万里长征第一步。哪怕上面每一行公式和代码都严丝合缝，训出来的模型依然可能在你想不到的地方花式翻车。下一节我们就来看看最典型的几种翻车现场。
